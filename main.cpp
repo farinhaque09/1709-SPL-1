@@ -1,68 +1,24 @@
 #include <torch/torch.h>
 
-#include <algorithm>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "baselines.h"
+#include "cli.h"
 #include "csv_utils.h"
+#include "inventory.h"
 #include "lstm_model.h"
 #include "metrics.h"
 #include "moving_average.h"
+#include "result_writer.h"
 #include "scaler.h"
 #include "simple_nn.h"
 #include "stats.h"
 #include "windowing.h"
-
-struct Config {
-    std::string csvPath = "data/sales_data.csv";
-    int windowSize = 14;
-    double trainRatio = 0.8;
-    double validationRatio = 0.1;
-    int epochs = 150;
-    int hiddenSize = 32;
-    double learningRate = 0.01;
-    int patience = 20;
-    double alpha = 0.3;
-    int previewRows = 5;
-};
-
-struct ModelResult {
-    std::string name;
-    std::vector<double> predictions;
-    MetricSet metrics;
-};
-
-Config parseArgs(int argc, char** argv) {
-    Config config;
-    for (int i = 1; i + 1 < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--csv") {
-            config.csvPath = argv[++i];
-        } else if (arg == "--window") {
-            config.windowSize = std::stoi(argv[++i]);
-        } else if (arg == "--train_ratio") {
-            config.trainRatio = std::stod(argv[++i]);
-        } else if (arg == "--val_ratio") {
-            config.validationRatio = std::stod(argv[++i]);
-        } else if (arg == "--epochs") {
-            config.epochs = std::stoi(argv[++i]);
-        } else if (arg == "--hidden") {
-            config.hiddenSize = std::stoi(argv[++i]);
-        } else if (arg == "--lr") {
-            config.learningRate = std::stod(argv[++i]);
-        } else if (arg == "--patience") {
-            config.patience = std::stoi(argv[++i]);
-        } else if (arg == "--alpha") {
-            config.alpha = std::stod(argv[++i]);
-        } else if (arg == "--preview") {
-            config.previewRows = std::stoi(argv[++i]);
-        }
-    }
-    return config;
-}
 
 torch::Tensor windowsToNNTensor(const std::vector<std::vector<double>>& windows) {
     int64_t rows = static_cast<int64_t>(windows.size());
@@ -100,135 +56,148 @@ torch::Tensor targetsToTensor(const std::vector<double>& targets) {
     return tensor;
 }
 
-void printLine() {
-    std::cout << "------------------------------------------------------------\n";
+void printMetricsTable(const std::vector<NamedMetrics>& rows) {
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << std::left << std::setw(20) << "Model" << std::right
+              << std::setw(10) << "MAE" << std::setw(10) << "RMSE" << std::setw(10) << "MAPE" << "\n";
+    for (const NamedMetrics& row : rows) {
+        std::cout << std::left << std::setw(20) << row.name << std::right
+                  << std::setw(10) << row.metrics.mae
+                  << std::setw(10) << row.metrics.rmse
+                  << std::setw(9) << row.metrics.mape << "%\n";
+    }
+
+    const NamedMetrics* best = &rows.front();
+    for (const NamedMetrics& row : rows) {
+        if (row.metrics.rmse < best->metrics.rmse) {
+            best = &row;
+        }
+    }
+    std::cout << "\nBest model by RMSE: " << best->name << "\n";
 }
 
-void printHistory(const std::string& name, const TrainingHistory& history) {
-    std::cout << std::setprecision(5);
-    std::cout << "    " << name << ": epochs run " << history.epochsRun
-              << " | best epoch " << history.bestEpoch
-              << " | stopped early: " << (history.stoppedEarly ? "yes" : "no") << "\n";
-    std::cout << "    " << name << ": first training loss " << history.trainLoss.front()
-              << " | last training loss " << history.trainLoss.back();
-    if (!history.validationLoss.empty()) {
-        double best = *std::min_element(history.validationLoss.begin(), history.validationLoss.end());
-        std::cout << " | best validation loss " << best;
+int runPipeline(const Config& config) {
+    std::cout << "Loading data from " << config.csvPath << "\n";
+    std::vector<SalesRecord> records = loadSalesCSV(config.csvPath);
+    int dropped = cleanSalesRecords(records);
+    std::cout << "Loaded " << records.size() << " rows (" << dropped << " dropped during cleaning)\n\n";
+
+    double currentStock = 0.0;
+    if (config.stockProvided) {
+        currentStock = config.currentStock;
+    } else if (records.back().hasStock) {
+        currentStock = records.back().stock;
+    } else {
+        throw std::runtime_error("The dataset has no stock column, so pass the current stock with --stock <units>");
     }
-    std::cout << "\n";
-    std::cout << std::setprecision(2);
+
+    printDataSummary(records);
+
+    std::vector<double> salesSeries;
+    salesSeries.reserve(records.size());
+    for (const SalesRecord& r : records) {
+        salesSeries.push_back(r.sales);
+    }
+
+    int trainCutoff = static_cast<int>(salesSeries.size() * config.trainRatio);
+    std::vector<double> trainPortionRaw(salesSeries.begin(), salesSeries.begin() + trainCutoff);
+
+    MinMaxScaler scaler;
+    scaler.fit(trainPortionRaw);
+    std::vector<double> scaledSeries = scaler.transform(salesSeries);
+
+    WindowedDataset windowed = createSlidingWindows(scaledSeries, config.windowSize);
+    TrainTestSplit split = trainTestSplit(windowed, config.trainRatio);
+
+    WindowedDataset fitData = split.train;
+    WindowedDataset validationData;
+    if (config.validationRatio > 0.0) {
+        TrainTestSplit inner = trainTestSplit(split.train, 1.0 - config.validationRatio);
+        fitData = inner.train;
+        validationData = inner.test;
+    }
+
+    std::cout << "\nTraining windows: " << fitData.X.size()
+              << " | Validation windows: " << validationData.X.size()
+              << " | Testing windows: " << split.test.X.size() << "\n";
+
+    torch::Tensor yFit = targetsToTensor(fitData.y);
+    torch::Tensor yValidation = targetsToTensor(validationData.y);
+
+    torch::Tensor xFitNN = windowsToNNTensor(fitData.X);
+    torch::Tensor xValidationNN = windowsToNNTensor(validationData.X);
+    torch::Tensor xTestNN = windowsToNNTensor(split.test.X);
+
+    torch::Tensor xFitLSTM = windowsToLSTMTensor(fitData.X);
+    torch::Tensor xValidationLSTM = windowsToLSTMTensor(validationData.X);
+    torch::Tensor xTestLSTM = windowsToLSTMTensor(split.test.X);
+
+    std::cout << "\nTraining Basic Neural Network baseline\n";
+    SimpleNN simpleNN(config.windowSize, config.hiddenSize);
+    trainSimpleNN(simpleNN, xFitNN, yFit, xValidationNN, yValidation,
+                  config.epochs, config.learningRate, config.patience);
+
+    std::cout << "\nTraining LSTM model\n";
+    LSTMModel lstmModel(1, config.hiddenSize, 1);
+    trainLSTM(lstmModel, xFitLSTM, yFit, xValidationLSTM, yValidation,
+              config.epochs, config.learningRate, config.patience);
+
+    std::vector<double> actualReal = scaler.inverseTransform(split.test.y);
+
+    std::vector<NamedSeries> predictions;
+    predictions.push_back({"naive", scaler.inverseTransform(NaiveModel::predict(split.test.X))});
+    predictions.push_back({"seasonal_naive", scaler.inverseTransform(SeasonalNaiveModel::predict(split.test.X, 7))});
+    predictions.push_back({"exp_smoothing", scaler.inverseTransform(
+        ExponentialSmoothingModel::predict(split.test.X, config.smoothingAlpha))});
+    predictions.push_back({"moving_average", scaler.inverseTransform(MovingAverageModel::predict(split.test.X))});
+    predictions.push_back({"basic_nn", scaler.inverseTransform(predictSimpleNN(simpleNN, xTestNN))});
+    predictions.push_back({"lstm", scaler.inverseTransform(predictLSTM(lstmModel, xTestLSTM))});
+
+    std::vector<NamedMetrics> metrics;
+    for (const NamedSeries& series : predictions) {
+        metrics.push_back({series.name, computeAllMetrics(actualReal, series.values)});
+    }
+
+    std::cout << "\nResults on the test set\n";
+    printMetricsTable(metrics);
+
+    std::filesystem::create_directories("results");
+    writeForecastResults("results/forecast_results.csv", actualReal, predictions);
+    writeMetricsSummary("results/metrics_summary.csv", metrics);
+
+    std::vector<double> lastWindowRaw(salesSeries.end() - config.windowSize, salesSeries.end());
+    std::vector<double> lastWindowScaled = scaler.transform(lastWindowRaw);
+    torch::Tensor lastWindowTensor = windowsToLSTMTensor({lastWindowScaled});
+    std::vector<double> nextDemandScaled = predictLSTM(lstmModel, lastWindowTensor);
+    double nextDemandReal = scaler.inverseSingle(nextDemandScaled[0]);
+
+    ReplenishmentResult replenishment = evaluateReplenishment(nextDemandReal, currentStock);
+
+    std::cout << "\nNext-period forecasted demand: " << replenishment.forecastDemand << " units\n";
+    std::cout << "Current stock: " << replenishment.currentStock << " units\n";
+    if (replenishment.needsReorder) {
+        std::cout << "Replenishment needed: order approximately "
+                  << replenishment.suggestedReorder << " more units\n";
+    } else {
+        std::cout << "No replenishment needed at this time\n";
+    }
+
+    std::cout << "\nResults written to results/forecast_results.csv and results/metrics_summary.csv\n";
+    return 0;
 }
 
 int main(int argc, char** argv) {
     try {
         Config config = parseArgs(argc, argv);
-        torch::manual_seed(42);
-
-        std::cout << "Time-Series Demand Forecasting Using LSTM - progress demo (LSTM and baselines)\n";
-        printLine();
-
-        std::cout << "[1] Loading, cleaning and summarising " << config.csvPath << "\n";
-        std::vector<SalesRecord> records = loadSalesCSV(config.csvPath);
-        int dropped = cleanSalesRecords(records);
-        std::cout << "    rows remaining: " << records.size() << " (" << dropped << " dropped)\n\n";
-        printDataSummary(records);
-        std::cout << std::fixed << std::setprecision(2);
-
-        std::vector<double> salesSeries;
-        salesSeries.reserve(records.size());
-        for (const SalesRecord& r : records) {
-            salesSeries.push_back(r.sales);
+        if (config.showHelp) {
+            printHelp();
+            return 0;
         }
-
-        std::cout << "\n[2] Scaling, windows and splits (window = " << config.windowSize << " days)\n";
-        int trainCutoff = static_cast<int>(salesSeries.size() * config.trainRatio);
-        std::vector<double> trainPortionRaw(salesSeries.begin(), salesSeries.begin() + trainCutoff);
-        MinMaxScaler scaler;
-        scaler.fit(trainPortionRaw);
-        std::vector<double> scaledSeries = scaler.transform(salesSeries);
-
-        WindowedDataset windowed = createSlidingWindows(scaledSeries, config.windowSize);
-        TrainTestSplit split = trainTestSplit(windowed, config.trainRatio);
-
-        WindowedDataset fitData = split.train;
-        WindowedDataset validationData;
-        if (config.validationRatio > 0.0) {
-            TrainTestSplit inner = trainTestSplit(split.train, 1.0 - config.validationRatio);
-            fitData = inner.train;
-            validationData = inner.test;
-        }
-        std::cout << "    training: " << fitData.X.size()
-                  << " | validation: " << validationData.X.size()
-                  << " | testing: " << split.test.X.size() << "\n";
-
-        std::vector<double> actualReal = scaler.inverseTransform(split.test.y);
-        std::vector<ModelResult> results;
-
-        std::cout << "\n[3] Classical baselines\n";
-        results.push_back({"Naive", scaler.inverseTransform(NaiveModel::predict(split.test.X)), {}});
-        results.push_back({"SeasonalNaive", scaler.inverseTransform(SeasonalNaiveModel::predict(split.test.X, 7)), {}});
-        results.push_back({"ExpSmoothing", scaler.inverseTransform(
-            ExponentialSmoothingModel::predict(split.test.X, config.alpha)), {}});
-        results.push_back({"MovingAvg", scaler.inverseTransform(MovingAverageModel::predict(split.test.X)), {}});
-        std::cout << "    Naive, Seasonal Naive (7 days), Exponential Smoothing (alpha "
-                  << config.alpha << "), Moving Average done\n";
-
-        torch::Tensor yFit = targetsToTensor(fitData.y);
-        torch::Tensor yValidation = targetsToTensor(validationData.y);
-
-        std::cout << "\n[4] Training the Basic Neural Network\n";
-        SimpleNN simpleNN(config.windowSize, config.hiddenSize);
-        TrainingHistory nnHistory = trainSimpleNN(simpleNN, windowsToNNTensor(fitData.X), yFit,
-                                                  windowsToNNTensor(validationData.X), yValidation,
-                                                  config.epochs, config.learningRate, config.patience);
-        printHistory("Basic NN", nnHistory);
-        results.push_back({"BasicNN", scaler.inverseTransform(
-            predictSimpleNN(simpleNN, windowsToNNTensor(split.test.X))), {}});
-
-        std::cout << "\n[5] Training the LSTM (1 input per day, " << config.hiddenSize
-                  << " hidden units, 1 layer)\n";
-        LSTMModel lstmModel(1, config.hiddenSize, 1);
-        TrainingHistory lstmHistory = trainLSTM(lstmModel, windowsToLSTMTensor(fitData.X), yFit,
-                                                windowsToLSTMTensor(validationData.X), yValidation,
-                                                config.epochs, config.learningRate, config.patience);
-        printHistory("LSTM", lstmHistory);
-        results.push_back({"LSTM", scaler.inverseTransform(
-            predictLSTM(lstmModel, windowsToLSTMTensor(split.test.X))), {}});
-
-        std::cout << "\n[6] First test days (real units)\n";
-        int preview = std::min(config.previewRows, static_cast<int>(actualReal.size()));
-        std::cout << "    " << std::setw(6) << "test#" << std::setw(10) << "actual"
-                  << std::setw(12) << "MovingAvg" << std::setw(10) << "BasicNN" << std::setw(10) << "LSTM" << "\n";
-        for (int i = 0; i < preview; ++i) {
-            std::cout << "    " << std::setw(6) << i << std::setw(10) << actualReal[i]
-                      << std::setw(12) << results[3].predictions[i]
-                      << std::setw(10) << results[4].predictions[i]
-                      << std::setw(10) << results[5].predictions[i] << "\n";
-        }
-
-        std::cout << "\n[7] Evaluation on the test set\n";
-        for (ModelResult& result : results) {
-            result.metrics = computeAllMetrics(actualReal, result.predictions);
-        }
-        std::cout << "    " << std::left << std::setw(16) << "Model" << std::right
-                  << std::setw(10) << "MAE" << std::setw(10) << "RMSE" << std::setw(10) << "MAPE" << "\n";
-        const ModelResult* best = &results.front();
-        for (const ModelResult& result : results) {
-            std::cout << "    " << std::left << std::setw(16) << result.name << std::right
-                      << std::setw(10) << result.metrics.mae << std::setw(10) << result.metrics.rmse
-                      << std::setw(9) << result.metrics.mape << "%\n";
-            if (result.metrics.rmse < best->metrics.rmse) {
-                best = &result;
-            }
-        }
-        std::cout << "\n    Best model by RMSE: " << best->name << "\n";
-
-        printLine();
-        std::cout << "Completed so far: data pipeline, statistics, five baselines, LSTM, early stopping.\n";
-        std::cout << "Next: command-line options, replenishment logic, result export, unit tests.\n";
-        return 0;
+        validateConfig(config);
+        return runPipeline(config);
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << "\n";
+        std::cerr << "Run with --help to see the available options.\n";
         return 1;
     }
 }

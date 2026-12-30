@@ -2,6 +2,7 @@
 
 #include <torch/torch.h>
 
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -71,7 +72,8 @@ TrainingHistory trainWithEarlyStopping(Model& model,
         }
 
         if (epoch % 20 == 0 || epoch == epochs) {
-            std::cout << "  [" << label << "] epoch " << epoch << "/" << epochs
+            std::cout << std::fixed << std::setprecision(5)
+                      << "  [" << label << "] epoch " << epoch << "/" << epochs
                       << " - training loss: " << trainLossValue;
             if (useValidation) {
                 std::cout << " | validation loss: " << monitoredLoss;

@@ -2,3 +2,4 @@ build/
 results/
 *.o
 train.csv
+*Zone.Identifier

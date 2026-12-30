@@ -77,6 +77,8 @@ void printMetricsTable(const std::vector<NamedMetrics>& rows) {
 }
 
 int runPipeline(const Config& config) {
+    torch::manual_seed(42);
+
     std::cout << "Loading data from " << config.csvPath << "\n";
     std::vector<SalesRecord> records = loadSalesCSV(config.csvPath);
     int dropped = cleanSalesRecords(records);

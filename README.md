@@ -88,22 +88,23 @@ results/   created when the program runs
 CMakeLists.txt
 ```
 
-## Sample output
-
-Console output has this shape (numbers depend on the run):
+## What a run prints
 
 ```
-Model                    MAE      RMSE      MAPE
-naive                <value>   <value>   <value>%
-seasonal_naive       <value>   <value>   <value>%
-exp_smoothing        <value>   <value>   <value>%
-moving_average       <value>   <value>   <value>%
-basic_nn             <value>   <value>   <value>%
-lstm                 <value>   <value>   <value>%
+./build/forecast --stock 20
+```
 
-Best model by RMSE: <name>
+1. A data summary: period, sales statistics and average sales per weekday.
+2. The number of training, validation and testing windows.
+3. The training loss of the Basic NN and the LSTM, with a message when early
+   stopping ends training.
+4. A table with the MAE, RMSE and MAPE of all six models, and the best model
+   by RMSE.
+5. The forecast for the next day, the current stock, and whether a reorder
+   is needed.
 
-Next-period forecasted demand: <value> units
-Current stock: <value> units
-Replenishment needed: order approximately <value> more units
+To keep a copy of the output, run:
+
+```
+./build/forecast --stock 20 | tee results/run_output.txt
 ```
